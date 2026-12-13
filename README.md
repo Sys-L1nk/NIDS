@@ -87,10 +87,11 @@ This NIDS pipeline follows a structured, three-stage workflow:
 - Trains multiple models (Autoencoder, XGBoost, scikit-learn models)  
 - Saves models, encoders, scalers, thresholds, and metadata to `saved_models/`
 
-### 3️⃣ NIDS Deployment (`NIDS_Deploy.py`)
-- Loads all pre-trained components  
-- Processes new samples  
-- Performs real-time intrusion detection  
+### 3️⃣ NIDS Deployment (`NIDS_Deploy.py` / `live_nids.py`)
+- Captures live packets with Scapy and Npcap, and groups them into flows
+- Rebuilds the 20 CICFlowMeter features the model was trained on
+- Classifies each flow with XGBoost and checks it with the autoencoder
+- Shows the results in a Gradio web page, next to a simple port-scan rule
 
 ---
 
@@ -99,7 +100,7 @@ This NIDS pipeline follows a structured, three-stage workflow:
 - **Deep Learning Autoencoder** for anomaly detection  
 - **XGBoost + ML Pipelines** for high-accuracy classification  
 - **Complete PCA Workflow** for dimensionality reduction  
-- **Ready-to-Use Deployment Script**  
+- **Live packet capture and detection** in a web page  
 - **Pretrained Models Included**  
 - **Feature importance analysis**  
 - **Interactive notebooks for exploration**  
@@ -111,36 +112,31 @@ This NIDS pipeline follows a structured, three-stage workflow:
 ```
 Network-Intrusion-Detection-System/
 │
-├── .gradio/                              # Gradio interface cache
-│   └── certificate.pem                   # SSL certificate
-│
-│
 ├── img/                            # images
 │   ├── dimensionality_reduction.png
 │   ├── feature_importance.png
-│   ├── MAE.png
-│   └── web_deployment_result.png
+│   ├── live_capture.jpg
+│   └── MAE.png
 │
 ├── notebooks/                            # Interactive analysis
 │   ├── Network_Intrusion_Detection_System.ipynb
 │   └── PCA_Analysis.ipynb
 │
 ├── saved_models/                         # ALL PRE-TRAINED MODELS
-│   ├── trained_nids_model.pkl           # Main scikit-learn model
 │   ├── trained_nids_model_xgb.model     # XGBoost model
 │   ├── trained_nids_model_autoencoder.h5 # TensorFlow autoencoder
 │   ├── trained_nids_model_scaler.pkl    # Feature scaler
 │   ├── trained_nids_model_label_encoder.pkl # Label encoder
 │   ├── trained_nids_model_features.pkl  # Feature list
-│   ├── trained_nids_model_metadata.pkl  # Training metadata
 │   └── trained_nids_model_threshold.pkl # Anomaly threshold
 │
 ├── feature_importance_results.csv        # Feature analysis
 ├── LICENSE                              # MIT License
-├── NIDS_Deploy.py                       # DEPLOYMENT SCRIPT
+├── NIDS_Deploy.py                       # Live detection web app (Gradio)
+├── live_nids.py                         # Packet capture, flow features, classification
+├── test_attack.py                       # Safe test attacks against 127.0.0.1
 ├── NIDS_Training.py                     # TRAINING SCRIPT
 ├── PCA_Analysis.py                      # PCA analysis script
-├── trained_nids_simple.pkl          # Lightweight model
 ├── README.md                            # This file
 └── requirements.txt                     # Dependencies
 ```
@@ -203,12 +199,26 @@ The script:
 * Saves all artifacts automatically
 * Generates metadata for deployment
 
-### 🛡️ Deploying the NIDS
-To run classification or anomaly detection:
+### 🛡️ Live detection
+Live capture needs [Npcap](https://npcap.com) on Windows. The Nmap installer includes it; tick "WinPcap API-compatible Mode" during setup.
+
+Start the web app and open http://127.0.0.1:7861:
 ```
 python NIDS_Deploy.py
 ```
-Loads all pre-trained models and performs inference on new network samples.
+Pick an interface (Wi-Fi, or Loopback for the test attacks) and press **Start capture**. The page shows grouped alerts and flagged flows, refreshed every 2 seconds. Every flow and its features are saved to `captures/`.
+
+The same thing works from the command line:
+```
+python live_nids.py --iface loopback
+python test_attack.py scan          # or bruteforce, flood, webattack
+```
+The test attacks only target 127.0.0.1.
+
+Notes on the features:
+* Flows follow CICFlowMeter: the side that sends the first packet is "forward", lengths are payload bytes, times are microseconds.
+* CICIDS2017's TCP flag columns have a known bug (flags were read from the first packet only, and SYN and PSH are swapped). `live_nids.py` copies that bug so the features match what the model learned.
+* The model only labels a narrow kind of traffic as "Port Scanning", and a plain `nmap -sS` scan comes out as normal. That is why the app also has a simple port-scan rule (one source hitting 20+ ports in 10 seconds). Rule alerts are labelled separately from model alerts.
 
 ### 📑 Pretrained Models
 Located in:
@@ -219,8 +229,7 @@ Includes:
 
 * Autoencoder
 * XGBoost classifier
-* Scikit-learn model
-* Scaler, encoder, metadata, threshold, features
+* Scaler, label encoder, threshold, features
 
 This enables instant model deployment without the need for retraining.
 
@@ -348,15 +357,15 @@ F1-Score: 0.9996
 - Lightweight model
 ---
 ## 🚀 Deployment Results
-### Web Interface Deployment
-<img src="img/web_deployment_result.png">
+### Live capture page
+<img src="img/live_capture.jpg">
 
 ### System Capabilities
 
-1. Real-time Processing: < 100ms inference time per sample
-2. Multi-model Ensemble: Combines XGBoost and Autoencoder
-3. Comprehensive Detection: 7 attack categories + anomalies
-4. User-friendly Interface: Web-based for easy access
+1. Live capture: packets are grouped into flows and classified once a second
+2. Two models: XGBoost for known attacks, autoencoder for anomalies
+3. Classes: Brute Force, DDoS, Port Scanning, Web Attacks and Normal Traffic, plus anomalies
+4. Web interface: start and stop capture and run test attacks from the browser
 ---
 ## 🤝 Contributing
 

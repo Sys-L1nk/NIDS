@@ -718,25 +718,6 @@ class NetworkIntrusionDetectionSystem:
             print(f"❌ Error loading model: {e}")
             return False
 
-    def save_model_simple(self, filename="nids_model_simple.pkl"):
-        """
-        Save a simple version of the model (just the object)
-        
-        Args:
-            filename: Output filename
-        
-        Returns:
-            bool: True if saving successful, False otherwise
-        """
-        try:
-            with open(filename, 'wb') as f:
-                pickle.dump(self, f)
-            print(f"✅ Model saved to {filename}")
-            return True
-        except Exception as e:
-            print(f"❌ Error saving model: {e}")
-            return False
-
 
 def main():
     """
@@ -759,10 +740,6 @@ def main():
         for key, value in results.items():
             print(f"{key}: {value}")
 
-        # Save simple model version for deployment
-        print("\n💾 Saving simple model version...")
-        nids.save_model_simple("trained_nids_simple.pkl")
-        
         # Deployment information
         print("\n" + "="*60)
         print("SYSTEM DEPLOYMENT READY")
@@ -772,90 +749,16 @@ def main():
         print("2. Known attack classification (XGBoost)")
         print("3. Novel anomaly detection (Autoencoder)")
         print("4. Comprehensive threat intelligence")
-        
-        # Save model globally for Gradio deployment
-        global trained_system
-        trained_system = nids
-        print("\n✅ Model saved globally as 'trained_system' for Gradio deployment")
 
     return nids
 
 
-def check_and_install_requirements():
-    """
-    Check if required packages are installed and install missing ones
-    """
-    required_packages = ['pandas', 'numpy', 'matplotlib', 'seaborn',
-                         'scikit-learn', 'xgboost', 'tensorflow', 'gdown']
-
-    import subprocess
-    import sys
-
-    # Check and install each required package
-    for package in required_packages:
-        try:
-            __import__(package.replace('-', '_'))
-            print(f"✓ {package} is already installed")
-        except ImportError:
-            print(f"Installing {package}...")
-            subprocess.check_call([sys.executable, "-m", "pip", "install", package])
-    
-    # Check joblib separately
-    try:
-        import joblib
-        print("✓ joblib is already installed")
-    except ImportError:
-        print("Installing joblib...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "joblib"])
-
-    print("\nAll requirements are satisfied!")
-
-
 if __name__ == "__main__":
-    """
-    Main execution block
-    """
-    # Check and install requirements
-    print("Checking requirements...")
-    check_and_install_requirements()
-
-    # Start NIDS training
-    print("\n" + "="*60)
+    print("=" * 60)
     print("NETWORK INTRUSION DETECTION SYSTEM - TRAINING")
-    print("="*60)
+    print("=" * 60)
 
-    # Run main training pipeline
-    trained_system = main()
+    main()
 
-    if trained_system:
-        # Offer to deploy immediately
-        print("\nExample deployment usage:")
-        print("Deployer ready for real-time predictions")
-        
-        deploy_now = input("\n🎯 Do you want to deploy the model now? (yes/no): ").strip().lower()
-        if deploy_now in ['yes', 'y']:
-            try:
-                # Try to launch Gradio interface
-                import gradio as gr
-                from NIDS_Gradio_App import deploy_nids
-                print("\n🚀 Launching Gradio interface...")
-                demo = deploy_nids(trained_system)
-                demo.launch(share=True)
-            except ImportError:
-                print("\n⚠️ Gradio not installed. To deploy, install it with:")
-                print("   pip install gradio")
-                print("\nThen run the deployment script separately.")
-            except Exception as e:
-                print(f"\n⚠️ Could not launch Gradio: {e}")
-                print("\nYou can still deploy using the saved model files.")
-        
-        # Final summary
-        print("\n" + "="*60)
-        print("MODEL TRAINING COMPLETE")
-        print("="*60)
-        print("\n📁 Saved model files:")
-        print("   - trained_nids_simple.pkl (Complete model for deployment)")
-        print("   - saved_models/ (Directory with all model components)")
-        print("\n🚀 To deploy using Gradio:")
-        print("   1. Make sure Gradio is installed: pip install gradio")
-        print("   2. Run the deployment script: python NIDS_Deploy.py")
+    print("\nModel files are in saved_models/.")
+    print("To run live detection: python NIDS_Deploy.py")
