@@ -28,7 +28,7 @@ import sys
 import threading
 import time
 import warnings
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import datetime
 
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
@@ -273,8 +273,13 @@ class FlowTable:
 # Reporting
 # ---------------------------------------------------------------------------
 class Reporter:
-    def __init__(self, model, csv_path, verbose, show_all, min_conf, scan_ports=20, scan_window=10.0):
+    def __init__(self, model, csv_path, verbose=False, show_all=False, min_conf=0.5,
+                 scan_ports=20, scan_window=10.0, quiet=False):
         self.model = model
+        self.quiet = quiet
+        self.lock = threading.RLock()
+        self.recent_flows = deque(maxlen=40)
+        self.recent_flagged = deque(maxlen=300)
         self.scan_ports = scan_ports
         self.scan_window = scan_window
         self.recent_ports = defaultdict(dict)
@@ -304,6 +309,10 @@ class Reporter:
     def handle(self, flows):
         if not flows:
             return
+        with self.lock:
+            self._handle(flows)
+
+    def _handle(self, flows):
         feats = [f.features() for f in flows]
         results = self.model.predict(feats)
         for f, x, r in zip(flows, feats, results):
@@ -311,7 +320,7 @@ class Reporter:
             self.counts[v] += 1
             when = datetime.fromtimestamp(f.start).strftime("%H:%M:%S")
 
-            if self.csv_file:
+            if self.csv_file and not self.csv_file.closed:
                 self.csv.writerow([when, f.src, f.sport, f.dst, f.dport, f.proto, len(f.times),
                                    v, r["predicted"], f"{r['confidence']:.4f}",
                                    f"{r['recon_error']:.5f}", int(r["is_anomaly"])]
@@ -327,12 +336,24 @@ class Reporter:
 
             self.check_scan_rule(f)
 
+            row = {"Time": when, "Verdict": v, "Model class": r["predicted"],
+                   "Confidence": round(r["confidence"] * 100, 1),
+                   "Recon. error": round(r["recon_error"], 4),
+                   "Source": f"{f.src}:{f.sport}", "Destination": f"{f.dst}:{f.dport}",
+                   "Proto": {6: "TCP", 17: "UDP"}.get(f.proto, str(f.proto)),
+                   "Packets fwd/bwd": f"{len(f.fwd_lens)}/{len(f.bwd_lens)}"}
+            self.recent_flows.appendleft(row)
+            if v != "Normal":
+                self.recent_flagged.appendleft(row)
+
+            if self.quiet:
+                continue
             if self.show_all or (self.verbose and v != "Normal"):
                 color = GREEN if v == "Normal" else (YELLOW if v == "Anomaly" else RED)
                 print(f"{DIM}{when}{RESET} {color}{v:<14}{RESET} "
                       f"{r['confidence'] * 100:5.1f}%  err {r['recon_error']:.3f}  "
                       f"{f.describe()}  pkts {len(f.fwd_lens)}/{len(f.bwd_lens)}")
-        if self.csv_file:
+        if self.csv_file and not self.csv_file.closed:
             self.csv_file.flush()
 
     def check_scan_rule(self, f):
@@ -355,6 +376,8 @@ class Reporter:
             self.dirty.add(key)
 
     def print_alerts(self, final=False):
+        if self.quiet:
+            return
         now = time.time()
         for key in sorted(self.dirty):
             v, src, dst = key
@@ -373,6 +396,26 @@ class Reporter:
                   f"{g['flows']} flows, {len(ports)} dst ports ({port_txt}) over {span:.1f}s")
         self.dirty = {k for k in self.dirty if self.groups[k]["flows"] != self.groups[k]["printed"]}
 
+    def alert_rows(self):
+        """Grouped alerts, newest activity first, for the web dashboard."""
+        with self.lock:
+            rows = []
+            for (v, src, dst), g in self.groups.items():
+                ports = sorted(g["ports"])
+                port_txt = ", ".join(map(str, ports[:6])) + (" ..." if len(ports) > 6 else "")
+                rows.append({
+                    "Detected by": "Rule" if v == RULE_SCAN else "Model",
+                    "Alert": v, "Source": src, "Destination": dst,
+                    "Flows": g["flows"], "Dst ports": len(ports), "Ports": port_txt,
+                    "First seen": datetime.fromtimestamp(g["first"]).strftime("%H:%M:%S"),
+                    "Last seen": datetime.fromtimestamp(g["last"]).strftime("%H:%M:%S"),
+                    "_last": g["last"],
+                })
+            rows.sort(key=lambda r: -r["_last"])
+            for r in rows:
+                del r["_last"]
+            return rows
+
     def status(self):
         total = sum(self.counts.values())
         parts = [f"{k} {v}" for k, v in self.counts.most_common()]
@@ -389,7 +432,8 @@ class Reporter:
                 print(f"  {v:<14} {src:>15} -> {dst:<15} {g['flows']:>6} flows, "
                       f"{len(g['ports'])} ports")
         if self.csv_file:
-            self.csv_file.close()
+            if not self.csv_file.closed:
+                self.csv_file.close()
             print(f"\nEvery flow with its features was saved to {self.csv_file.name}")
 
 
@@ -424,58 +468,148 @@ def run_pcap(path, table, reporter):
     reporter.print_alerts(final=True)
 
 
-def run_live(iface, table, reporter, duration, bpf):
-    from scapy.all import AsyncSniffer
+class LiveMonitor:
+    """Capture on one interface in the background and classify flows once a
+    second. Used by the command line (run_live) and by the Gradio tab."""
 
-    pending = []
-    pending_lock = threading.Lock()
+    def __init__(self, model, idle_timeout=15.0, min_conf=0.5, scan_ports=20, scan_window=10.0,
+                 bpf="ip and (tcp or udp)", save_csv=True, quiet=True, verbose=False, show_all=False):
+        self.model = model
+        self.idle_timeout = idle_timeout
+        self.bpf = bpf
+        self.save_csv = save_csv
+        self.reporter_args = dict(verbose=verbose, show_all=show_all, min_conf=min_conf,
+                                  scan_ports=scan_ports, scan_window=scan_window, quiet=quiet)
+        self.reporter = None
+        self.iface_name = None
+        self.started_at = None
+        self.error = None
+        self._sniffer = None
+        self._thread = None
+        self._stop = threading.Event()
 
-    def on_packet(pkt):
-        p = parse_packet(pkt)
-        if p is None:
-            return
-        finished = table.add(p)
-        if finished:
-            with pending_lock:
-                pending.extend(finished)
+    @property
+    def running(self):
+        return self._thread is not None and self._thread.is_alive()
 
-    sniffer = AsyncSniffer(iface=iface, prn=on_packet, store=False, filter=bpf)
-    sniffer.start()
-    time.sleep(0.5)
-    if not sniffer.running:
-        print("Capture did not start. Is Npcap installed, and is the interface name right?")
-        print("Try: python live_nids.py --list-ifaces")
-        return
+    def start(self, iface):
+        from scapy.all import AsyncSniffer
+        if self.running:
+            return True
+        self.error = None
+        csv_path = None
+        if self.save_csv:
+            csv_path = os.path.join(HERE, "captures", f"flows_{datetime.now():%Y%m%d_%H%M%S}.csv")
+        self.table = FlowTable(self.idle_timeout)
+        self.reporter = Reporter(self.model, csv_path, **self.reporter_args)
+        self._pending = []
+        self._pending_lock = threading.Lock()
 
-    name = getattr(iface, "description", None) or str(iface)
-    print(f"Capturing on {name}. Press Ctrl+C to stop.\n")
-    started = last_status = time.time()
-    try:
-        while True:
-            time.sleep(1.0)
+        def on_packet(pkt):
+            p = parse_packet(pkt)
+            if p is None:
+                return
+            finished = self.table.add(p)
+            if finished:
+                with self._pending_lock:
+                    self._pending.extend(finished)
+
+        self._sniffer = AsyncSniffer(iface=iface, prn=on_packet, store=False, filter=self.bpf)
+        try:
+            self._sniffer.start()
+        except Exception as e:
+            self.error = f"Capture did not start: {e}"
+            return False
+        time.sleep(0.5)
+        if not self._sniffer.running:
+            self.error = ("Capture did not start. Is Npcap installed, and is the interface name right? "
+                          "Try: python live_nids.py --list-ifaces")
+            return False
+
+        self.iface_name = getattr(iface, "description", None)
+        if not self.iface_name:
+            try:
+                from scapy.all import conf
+                self.iface_name = conf.ifaces.dev_from_networkname(iface).description
+            except Exception:
+                self.iface_name = str(iface)
+        self.started_at = time.time()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return True
+
+    def _drain(self):
+        with self._pending_lock:
+            done = self._pending[:]
+            self._pending.clear()
+        return done
+
+    def _loop(self):
+        last_status = time.time()
+        while not self._stop.wait(1.0):
             now = time.time()
-            with pending_lock:
-                done = pending[:]
-                pending.clear()
-            done += table.expire(now)
-            reporter.handle(done)
-            reporter.print_alerts()
-            if now - last_status >= 10:
-                print(f"{DIM}[{datetime.now():%H:%M:%S}] {reporter.status()}{RESET}")
+            try:
+                self.reporter.handle(self._drain() + self.table.expire(now))
+            except Exception as e:
+                self.error = f"Classification error: {e}"
+            self.reporter.print_alerts()
+            if not self.reporter.quiet and now - last_status >= 10:
+                print(f"{DIM}[{datetime.now():%H:%M:%S}] {self.reporter.status()}{RESET}")
                 last_status = now
-            if duration and now - started >= duration:
+        try:
+            self._sniffer.stop()
+        except Exception:
+            pass
+        self.reporter.handle(self._drain() + self.table.expire(0, everything=True))
+        self.reporter.print_alerts(final=True)
+
+    def stop(self):
+        if self._thread is None:
+            return
+        self._stop.set()
+        self._thread.join(timeout=30)
+        if self.reporter and self.reporter.csv_file and not self.reporter.csv_file.closed:
+            self.reporter.csv_file.close()
+
+
+def run_live(iface, model, args):
+    monitor = LiveMonitor(model, args.idle_timeout, args.min_conf, args.scan_ports, args.scan_window,
+                          args.filter, save_csv=not args.no_csv, quiet=False,
+                          verbose=args.verbose, show_all=args.show_all)
+    if not monitor.start(iface):
+        print(monitor.error)
+        return None
+    print(f"Capturing on {monitor.iface_name}. Press Ctrl+C to stop.\n")
+    try:
+        while monitor.running:
+            time.sleep(0.5)
+            if args.duration and time.time() - monitor.started_at >= args.duration:
                 break
     except KeyboardInterrupt:
         pass
     finally:
-        try:
-            sniffer.stop()
-        except Exception:
-            pass
-        with pending_lock:
-            done = pending[:]
-        reporter.handle(done + table.expire(0, everything=True))
-        reporter.print_alerts(final=True)
+        monitor.stop()
+    return monitor.reporter
+
+
+def list_interfaces():
+    """(label, value) pairs for capture interfaces that have an IPv4 address,
+    default interface first, loopback last."""
+    from scapy.all import conf
+    default = conf.iface
+    out = []
+    for iface in conf.ifaces.values():
+        ip = getattr(iface, "ip", None)
+        if not ip or ip.startswith("169.254") or ip.startswith("127."):
+            continue
+        label = f"{iface.description} ({ip})"
+        if iface.network_name == getattr(default, "network_name", None):
+            out.insert(0, (label, iface.network_name))
+        else:
+            out.append((label, iface.network_name))
+    out.append(("Loopback, 127.0.0.1 (use this for the test attacks)", resolve_iface("loopback")))
+    return out
 
 
 def main():
@@ -509,20 +643,19 @@ def main():
     print(f"Model ready: {len(model.features)} features, classes {model.classes}, "
           f"anomaly threshold {model.threshold:.4f}")
 
-    csv_path = None
-    if not args.no_csv:
-        csv_path = os.path.join(HERE, "captures", f"flows_{datetime.now():%Y%m%d_%H%M%S}.csv")
-
-    table = FlowTable(args.idle_timeout)
-    reporter = Reporter(model, csv_path, args.verbose, args.show_all, args.min_conf,
-                        args.scan_ports, args.scan_window)
-
     if args.pcap:
+        csv_path = None
+        if not args.no_csv:
+            csv_path = os.path.join(HERE, "captures", f"flows_{datetime.now():%Y%m%d_%H%M%S}.csv")
+        table = FlowTable(args.idle_timeout)
+        reporter = Reporter(model, csv_path, args.verbose, args.show_all, args.min_conf,
+                            args.scan_ports, args.scan_window)
         run_pcap(args.pcap, table, reporter)
     else:
-        run_live(resolve_iface(args.iface), table, reporter, args.duration, args.filter)
+        reporter = run_live(resolve_iface(args.iface), model, args)
 
-    reporter.summary()
+    if reporter:
+        reporter.summary()
 
 
 if __name__ == "__main__":

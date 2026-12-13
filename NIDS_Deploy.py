@@ -21,6 +21,13 @@ try:
 except ImportError:
     xgb = None
 
+try:
+    from live_dashboard import build_live_tab
+    LIVE_IMPORT_ERROR = None
+except Exception as e:
+    build_live_tab = None
+    LIVE_IMPORT_ERROR = e
+
 # ---------------------------------------------------------------------------
 # Colors: neutral grays + one blue accent. Green / amber / red are used only
 # for the verdict so the result is readable at a glance.
@@ -329,66 +336,14 @@ class NIDSDeployer:
         """
 
     def create_gradio_interface(self):
-        names = list(self.nids.feature_names)
-
-        def make_slider(feature):
-            lo, hi, default, step = FEATURE_CONFIGS.get(feature, (0, 1000000, 0, 1))
-            return gr.Slider(label=feature, minimum=lo, maximum=hi, value=default, step=step)
-
-        def analyze(*values):
-            result = self.predict_single_observation(dict(zip(names, values)))
-            if "error" in result:
-                return self.create_error_html(result["error"]), {}
-            return self.create_result_html(result), result["all_probabilities"]
-
-        def load_preset(choice):
-            if choice not in PRESETS:
-                return [FEATURE_CONFIGS.get(n, (0, 1000000, 0, 1))[2] for n in names]
-            lookup = dict(zip(DEFAULT_FEATURES, PRESETS[choice]))
-            return [lookup.get(n, FEATURE_CONFIGS.get(n, (0, 0, 0, 1))[2]) for n in names]
-
         theme = gr.themes.Default(primary_hue="blue", neutral_hue="gray")
 
         with gr.Blocks(title="Network Intrusion Detection") as demo:
-            gr.Markdown(
-                "# Network Intrusion Detection\n"
-                "Pick an example or set the traffic values, then click **Analyze**."
-            )
-
-            with gr.Row():
-                with gr.Column(scale=1):
-                    preset = gr.Dropdown(
-                        choices=[CUSTOM] + list(PRESETS.keys()),
-                        value=CUSTOM,
-                        label="Example traffic",
-                    )
-
-                    sliders = {}
-                    for f in names:
-                        if f in MAIN_FEATURES:
-                            sliders[f] = make_slider(f)
-
-                    with gr.Accordion("More settings", open=False):
-                        for f in names:
-                            if f not in MAIN_FEATURES:
-                                sliders[f] = make_slider(f)
-
-                    inputs = [sliders[f] for f in names]
-                    analyze_btn = gr.Button("Analyze", variant="primary")
-
-                with gr.Column(scale=1):
-                    result_html = gr.HTML(
-                        "<div id='result-card'><h2>No result yet</h2>"
-                        "Choose an example or click Analyze.</div>"
-                    )
-                    prob_label = gr.Label(label="Class probabilities", num_top_classes=5)
-
-            preset.change(load_preset, inputs=preset, outputs=inputs).then(
-                lambda c: None, inputs=preset
-            ).then(
-                analyze, inputs=inputs, outputs=[result_html, prob_label]
-            )
-            analyze_btn.click(analyze, inputs=inputs, outputs=[result_html, prob_label])
+            gr.Markdown("# Network Intrusion Detection")
+            if build_live_tab is not None:
+                build_live_tab()
+            else:
+                gr.Markdown(f"Live capture is not available: {LIVE_IMPORT_ERROR}")
 
         demo.theme = theme
         demo.css = CSS
@@ -422,7 +377,7 @@ if __name__ == "__main__":
             print(f"Could not load trained system: {e}")
 
     demo = deploy_nids(trained_system)
-    print("Open http://127.0.0.1:7860 in your browser (Ctrl+C to stop)")
+    print("Open http://127.0.0.1:7861 in your browser (Ctrl+C to stop)")
     demo.launch(
         server_name="127.0.0.1",
         server_port=7861,
