@@ -400,4 +400,4 @@ This project is licensed under the [MIT License](LICENSE). You are free to use, 
 ---
 ## 🌟 About Me  
 
-Hi, there!. I am Vladimir Illich Arunan, an engineering student with a deep passion for understanding the inner workings of the digital world. My goal is to master the systems that power modern technology—not just to build and innovate, but also to test their limits through cybersecurity.
+Hi, there!. I am Shahroz Irfan, an engineering student with a deep passion for understanding the inner workings of the digital world. My goal is to master the systems that power modern technology—not just to build and innovate, but also to test their limits through cybersecurity.
